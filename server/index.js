@@ -16,7 +16,7 @@ const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
 const QRCode = require('qrcode');
-const { db, computeMemberStatus, hashPassword } = require('./db');
+const { db, computeMemberStatus, hashPassword, addDaysStr } = require('./db');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -63,28 +63,52 @@ function getMemberWithDetails(memberId) {
   const member = db.prepare('SELECT * FROM members WHERE id_member = ?').get(memberId);
   if (!member) return null;
 
-  // Find latest or active membership
+  const todayStr = getWibDate();
+
+  // Find latest or active membership (prioritize active/frozen over older expired records)
   const membership = db.prepare(`
     SELECT m.*, p.nama_paket, p.harga, p.durasi, p.fasilitas as paket_fasilitas
     FROM memberships m
     JOIN packages p ON m.paket_id = p.id_paket
     WHERE m.member_id = ?
-    ORDER BY m.tanggal_berakhir DESC, m.id_membership DESC
+    ORDER BY
+      CASE
+        WHEN COALESCE(m.is_frozen, 0) = 0 AND m.tanggal_berakhir >= ? THEN 0
+        WHEN COALESCE(m.is_frozen, 0) = 1 THEN 1
+        ELSE 2
+      END ASC,
+      m.tanggal_berakhir DESC,
+      m.id_membership DESC
     LIMIT 1
-  `).get(memberId);
+  `).get(memberId, todayStr);
 
-  const status = computeMemberStatus(membership ? membership.tanggal_berakhir : null);
+  const isFrozen = Number(membership?.is_frozen) === 1;
+  const status = computeMemberStatus(membership ? membership.tanggal_berakhir : null, isFrozen ? 1 : 0);
 
   // Compute remaining days
   let sisaHari = 0;
-  if (membership && membership.tanggal_berakhir) {
-    const today = getWibDate();
-    const diff = new Date(membership.tanggal_berakhir) - new Date(today);
+  if (isFrozen && membership) {
+    sisaHari = membership.frozen_remaining_days != null
+      ? Number(membership.frozen_remaining_days)
+      : Number(membership.durasi || 0);
+  } else if (membership && membership.tanggal_berakhir) {
+    const diff = new Date(membership.tanggal_berakhir) - new Date(todayStr);
     sisaHari = Math.ceil(diff / (1000 * 60 * 60 * 24));
   }
 
+  // Check if member has already checked in at least once since current membership started/created
+  let hasCheckedInCurrent = false;
+  if (membership) {
+    const startCheckDate = membership.activated_at || membership.tanggal_mulai || (membership.created_at ? membership.created_at.slice(0, 10) : todayStr);
+    const firstLog = db.prepare(`
+      SELECT id_log FROM checkin_logs
+      WHERE member_id = ? AND hasil_validasi = 'ACCESS GRANTED' AND tanggal >= ?
+      LIMIT 1
+    `).get(memberId, startCheckDate);
+    hasCheckedInCurrent = !!firstLog;
+  }
+
   // Check if member is currently inside any facility
-  const todayStr = getWibDate();
   const activeLog = db.prepare(`
     SELECT * FROM checkin_logs 
     WHERE member_id = ? AND tanggal = ? AND jam_keluar IS NULL AND hasil_validasi = 'ACCESS GRANTED'
@@ -94,6 +118,9 @@ function getMemberWithDetails(memberId) {
   return {
     ...member,
     status,
+    is_frozen: isFrozen,
+    activation_mode: membership?.activation_mode || 'immediate',
+    has_checked_in_current: hasCheckedInCurrent,
     sisa_hari: sisaHari,
     membership: membership || null,
     currently_inside: activeLog ? activeLog.fasilitas : null,
@@ -269,11 +296,13 @@ app.get('/api/dashboard', (req, res) => {
     let memberAktif = 0;
     let memberExpiringSoon = 0;
     let memberExpired = 0;
+    let memberFrozen = 0;
 
     for (const m of allMembers) {
       const details = getMemberWithDetails(m.id_member);
       if (details.status === 'Active') memberAktif++;
       else if (details.status === 'Expiring Soon') memberExpiringSoon++;
+      else if (details.status === 'Frozen') memberFrozen++;
       else memberExpired++;
     }
 
@@ -317,6 +346,7 @@ app.get('/api/dashboard', (req, res) => {
         member_aktif: memberAktif,
         member_expired: memberExpired,
         member_expiring_soon: memberExpiringSoon,
+        member_frozen: memberFrozen,
         total_checkin: totalCheckin,
         today_checkin: todayCheckin,
         pendapatan: pendapatan,
@@ -447,7 +477,9 @@ app.post('/api/members', upload.single('foto_file'), async (req, res) => {
       paket_id,
       tanggal_mulai,
       metode_bayar,
-      foto_data
+      foto_data,
+      bekukan_awal,
+      activation_mode
     } = req.body;
 
     if (!nama || !no_hp || !paket_id) {
@@ -477,11 +509,12 @@ app.post('/api/members', upload.single('foto_file'), async (req, res) => {
       return res.status(400).json({ success: false, message: 'Paket yang dipilih tidak valid' });
     }
 
+    const todayStr = getWibDate();
+    const isFreezeFirstCheckin = bekukan_awal === true || bekukan_awal === 'true' || bekukan_awal === '1' || activation_mode === 'first_checkin';
+
     // Calculate dates
-    const startDate = tanggal_mulai || getWibDate();
-    const endDateObj = new Date(startDate);
-    endDateObj.setDate(endDateObj.getDate() + Number(pkg.durasi));
-    const endDate = endDateObj.toISOString().split('T')[0];
+    const startDate = isFreezeFirstCheckin ? todayStr : (tanggal_mulai || todayStr);
+    const endDate = addDaysStr(startDate, Number(pkg.durasi));
 
     // Insert Member
     db.prepare(`
@@ -491,9 +524,22 @@ app.post('/api/members', upload.single('foto_file'), async (req, res) => {
 
     // Insert Membership
     db.prepare(`
-      INSERT INTO memberships (member_id, paket_id, tanggal_mulai, tanggal_berakhir, status_pembayaran)
-      VALUES (?, ?, ?, ?, 'Lunas')
-    `).run(newId, pkg.id_paket, startDate, endDate);
+      INSERT INTO memberships (
+        member_id, paket_id, tanggal_mulai, tanggal_berakhir, status_pembayaran,
+        is_frozen, activation_mode, activated_at, frozen_at, frozen_remaining_days
+      )
+      VALUES (?, ?, ?, ?, 'Lunas', ?, ?, ?, ?, ?)
+    `).run(
+      newId,
+      pkg.id_paket,
+      startDate,
+      endDate,
+      isFreezeFirstCheckin ? 1 : 0,
+      isFreezeFirstCheckin ? 'first_checkin' : 'immediate',
+      isFreezeFirstCheckin ? null : startDate,
+      isFreezeFirstCheckin ? todayStr : null,
+      isFreezeFirstCheckin ? Number(pkg.durasi) : null
+    );
 
     const membershipRow = db.prepare('SELECT id_membership FROM memberships WHERE member_id = ? ORDER BY id_membership DESC LIMIT 1').get(newId);
 
@@ -517,7 +563,9 @@ app.post('/api/members', upload.single('foto_file'), async (req, res) => {
 
     res.json({
       success: true,
-      message: 'Member baru berhasil didaftarkan!',
+      message: isFreezeFirstCheckin
+        ? `Member ${nama.trim()} terdaftar dalam status DIBEKUKAN. Masa aktif ${pkg.durasi} hari akan mulai dihitung saat check-in pertama!`
+        : 'Member baru berhasil didaftarkan!',
       data: fullMember,
       qr_image: qrDataUrl
     });
@@ -567,7 +615,7 @@ app.put('/api/members/:id', upload.single('foto_file'), (req, res) => {
 app.post('/api/members/:id/renew', (req, res) => {
   try {
     const memberId = req.params.id;
-    const { paket_id, tanggal_mulai, metode_bayar } = req.body;
+    const { paket_id, tanggal_mulai, metode_bayar, bekukan_awal, activation_mode } = req.body;
 
     const member = getMemberWithDetails(memberId);
     if (!member) {
@@ -579,31 +627,45 @@ app.post('/api/members/:id/renew', (req, res) => {
       return res.status(400).json({ success: false, message: 'Paket tidak valid' });
     }
 
-    // Date logic:
-    // If user specified custom start date, use it.
-    // If not, if current membership is still active, start date = day after old end date.
-    // If already expired, start date = today.
     const todayStr = getWibDate();
+    const isFreezeFirstCheckin = bekukan_awal === true || bekukan_awal === 'true' || bekukan_awal === '1' || activation_mode === 'first_checkin';
+
+    // Date logic:
+    // If frozen until first check-in, use provisional today..today+durasi (re-anchored on first check-in).
+    // Else if custom start date provided, use it.
+    // Else if current active (non-frozen) membership hasn't expired, start day after old end date.
+    // Else start today.
     let startDate = tanggal_mulai;
-    if (!startDate) {
-      if (member.membership && member.membership.tanggal_berakhir >= todayStr) {
-        const nextDay = new Date(member.membership.tanggal_berakhir);
-        nextDay.setDate(nextDay.getDate() + 1);
-        startDate = nextDay.toISOString().split('T')[0];
+    if (isFreezeFirstCheckin) {
+      startDate = todayStr;
+    } else if (!startDate) {
+      if (member.membership && !member.is_frozen && member.membership.tanggal_berakhir >= todayStr) {
+        startDate = addDaysStr(member.membership.tanggal_berakhir, 1);
       } else {
         startDate = todayStr;
       }
     }
 
-    const endDateObj = new Date(startDate);
-    endDateObj.setDate(endDateObj.getDate() + Number(pkg.durasi));
-    const endDate = endDateObj.toISOString().split('T')[0];
+    const endDate = addDaysStr(startDate, Number(pkg.durasi));
 
     // Insert new membership record
     db.prepare(`
-      INSERT INTO memberships (member_id, paket_id, tanggal_mulai, tanggal_berakhir, status_pembayaran)
-      VALUES (?, ?, ?, ?, 'Lunas')
-    `).run(memberId, pkg.id_paket, startDate, endDate);
+      INSERT INTO memberships (
+        member_id, paket_id, tanggal_mulai, tanggal_berakhir, status_pembayaran,
+        is_frozen, activation_mode, activated_at, frozen_at, frozen_remaining_days
+      )
+      VALUES (?, ?, ?, ?, 'Lunas', ?, ?, ?, ?, ?)
+    `).run(
+      memberId,
+      pkg.id_paket,
+      startDate,
+      endDate,
+      isFreezeFirstCheckin ? 1 : 0,
+      isFreezeFirstCheckin ? 'first_checkin' : 'immediate',
+      isFreezeFirstCheckin ? null : startDate,
+      isFreezeFirstCheckin ? todayStr : null,
+      isFreezeFirstCheckin ? Number(pkg.durasi) : null
+    );
 
     const membershipRow = db.prepare('SELECT id_membership FROM memberships WHERE member_id = ? ORDER BY id_membership DESC LIMIT 1').get(memberId);
 
@@ -617,12 +679,118 @@ app.post('/api/members/:id/renew', (req, res) => {
 
     res.json({
       success: true,
-      message: `Membership ${member.nama} berhasil diperpanjang hingga ${endDate}!`,
+      message: isFreezeFirstCheckin
+        ? `Membership ${member.nama} berhasil diperpanjang dalam status DIBEKUKAN! Masa aktif ${pkg.durasi} hari akan dimulai saat check-in pertama.`
+        : `Membership ${member.nama} berhasil diperpanjang hingga ${endDate}!`,
       data: updatedMember
     });
   } catch (err) {
     console.error('Error renewing membership:', err);
     res.status(500).json({ success: false, message: 'Gagal memperpanjang membership: ' + err.message });
+  }
+});
+
+// Freeze Membership (Bekukan akses member di web)
+app.post('/api/members/:id/freeze', (req, res) => {
+  try {
+    const memberId = req.params.id;
+    const { mode = 'auto' } = req.body || {};
+    const member = getMemberWithDetails(memberId);
+
+    if (!member) {
+      return res.status(404).json({ success: false, message: 'Member tidak ditemukan' });
+    }
+    if (!member.membership) {
+      return res.status(400).json({ success: false, message: 'Member belum memiliki paket membership' });
+    }
+    if (member.status === 'Expired') {
+      return res.status(400).json({ success: false, message: 'Membership sudah kedaluwarsa. Silakan perpanjang paket terlebih dahulu.' });
+    }
+    if (member.status === 'Frozen' || Number(member.membership.is_frozen) === 1) {
+      return res.status(400).json({ success: false, message: 'Akses member ini sudah dalam status dibekukan.' });
+    }
+
+    const todayStr = getWibDate();
+    const useFirstCheckinMode = mode === 'first_checkin' || (mode === 'auto' && !member.has_checked_in_current);
+
+    let freezeMode;
+    let remainingDays;
+    if (useFirstCheckinMode) {
+      freezeMode = 'first_checkin';
+      remainingDays = Number(member.membership.durasi || 30);
+    } else {
+      freezeMode = 'manual_freeze';
+      const diff = new Date(member.membership.tanggal_berakhir) - new Date(todayStr);
+      remainingDays = Math.max(1, Math.ceil(diff / (1000 * 60 * 60 * 24)));
+    }
+
+    db.prepare(`
+      UPDATE memberships
+      SET is_frozen = 1,
+          activation_mode = ?,
+          frozen_at = ?,
+          frozen_remaining_days = ?
+      WHERE id_membership = ?
+    `).run(freezeMode, todayStr, remainingDays, member.membership.id_membership);
+
+    const updatedMember = getMemberWithDetails(memberId);
+    const msg = freezeMode === 'first_checkin'
+      ? `Akses ${member.nama} dibekukan. Masa aktif penuh (${remainingDays} hari) akan mulai berjalan otomatis saat check-in pertama!`
+      : `Akses ${member.nama} dibekukan sementara (sisa ${remainingDays} hari tersimpan).`;
+
+    res.json({
+      success: true,
+      message: msg,
+      data: updatedMember
+    });
+  } catch (err) {
+    console.error('Error freezing membership:', err);
+    res.status(500).json({ success: false, message: 'Gagal membekukan membership: ' + err.message });
+  }
+});
+
+// Unfreeze Membership (Buka pembekuan akses secara manual dari web)
+app.post('/api/members/:id/unfreeze', (req, res) => {
+  try {
+    const memberId = req.params.id;
+    const member = getMemberWithDetails(memberId);
+
+    if (!member) {
+      return res.status(404).json({ success: false, message: 'Member tidak ditemukan' });
+    }
+    if (!member.membership || Number(member.membership.is_frozen) !== 1) {
+      return res.status(400).json({ success: false, message: 'Membership tidak dalam status dibekukan' });
+    }
+
+    const todayStr = getWibDate();
+    const daysToGive = member.membership.activation_mode === 'first_checkin'
+      ? Number(member.membership.durasi || member.membership.frozen_remaining_days || 30)
+      : Math.max(1, Number(member.membership.frozen_remaining_days || member.membership.durasi || 1));
+
+    const newEndDate = addDaysStr(todayStr, daysToGive);
+
+    db.prepare(`
+      UPDATE memberships
+      SET tanggal_mulai = ?,
+          tanggal_berakhir = ?,
+          is_frozen = 0,
+          activation_mode = 'immediate',
+          activated_at = ?,
+          frozen_at = NULL,
+          frozen_remaining_days = NULL
+      WHERE id_membership = ?
+    `).run(todayStr, newEndDate, todayStr, member.membership.id_membership);
+
+    const updatedMember = getMemberWithDetails(memberId);
+
+    res.json({
+      success: true,
+      message: `Pembekuan akses ${member.nama} dibuka! Masa aktif ${daysToGive} hari dimulai hari ini hingga ${newEndDate}.`,
+      data: updatedMember
+    });
+  } catch (err) {
+    console.error('Error unfreezing membership:', err);
+    res.status(500).json({ success: false, message: 'Gagal membuka pembekuan membership: ' + err.message });
   }
 });
 
@@ -840,7 +1008,7 @@ app.post('/api/checkin/scan', (req, res) => {
       });
     }
 
-    // 2. Validate Membership Expiration
+    // 2. Validate Membership Existence & Expiration
     if (member.status === 'Expired' || !member.membership) {
       // Record failed check-in attempt
       db.prepare(`
@@ -866,7 +1034,7 @@ app.post('/api/checkin/scan', (req, res) => {
       });
     }
 
-    // 3. Validate Facility Access Rule
+    // 3. Validate Facility Access Rule (must check BEFORE auto-activating frozen first check-in!)
     const allowedFacility = member.membership.paket_fasilitas; // 'Gym', 'Pool', 'Gym+Pool'
     let hasAccess = false;
 
@@ -903,32 +1071,78 @@ app.post('/api/checkin/scan', (req, res) => {
       });
     }
 
+    // 3b. Handle Frozen Membership:
+    // - If frozen waiting for first check-in (activation_mode === 'first_checkin'):
+    //   Automatically open & start counting duration from TODAY!
+    // - If manually paused mid-membership ('manual_freeze'):
+    //   Prompt front desk with 1-click "Buka Pembekuan & Check-in".
+    let currentMember = member;
+    let justActivated = false;
+
+    if (Number(currentMember.membership.is_frozen) === 1) {
+      if (currentMember.membership.activation_mode === 'first_checkin') {
+        const daysToGive = Number(currentMember.membership.frozen_remaining_days || currentMember.membership.durasi || 30);
+        const newEndDate = addDaysStr(todayStr, daysToGive);
+
+        db.prepare(`
+          UPDATE memberships
+          SET tanggal_mulai = ?,
+              tanggal_berakhir = ?,
+              is_frozen = 0,
+              activation_mode = 'immediate',
+              activated_at = ?,
+              frozen_at = NULL,
+              frozen_remaining_days = NULL
+          WHERE id_membership = ?
+        `).run(todayStr, newEndDate, todayStr, currentMember.membership.id_membership);
+
+        currentMember = getMemberWithDetails(currentMember.id_member);
+        justActivated = true;
+      } else {
+        return res.json({
+          success: false,
+          action: 'CHECK_IN',
+          status: 'FROZEN',
+          title: 'AKSES SEDANG DIBEKUKAN',
+          member: currentMember,
+          fasilitas,
+          sisa_hari: currentMember.sisa_hari,
+          message: `Membership ${currentMember.nama} sedang dibekukan sementara (tersimpan sisa ${currentMember.sisa_hari} hari). Buka pembekuan untuk masuk?`
+        });
+      }
+    }
+
     // 4. ACCESS GRANTED!
     db.prepare(`
       INSERT INTO checkin_logs (member_id, fasilitas, tanggal, jam_masuk, jam_keluar, hasil_validasi, catatan)
       VALUES (?, ?, ?, ?, NULL, 'ACCESS GRANTED', ?)
     `).run(
-      member.id_member,
+      currentMember.id_member,
       fasilitas,
       todayStr,
       nowTimeStr,
-      `Akses berhasil menggunakan paket ${member.membership.nama_paket}`
+      justActivated
+        ? `Aktivasi check-in pertama! Paket ${currentMember.membership.nama_paket} aktif ${todayStr} s/d ${currentMember.membership.tanggal_berakhir}`
+        : `Akses berhasil menggunakan paket ${currentMember.membership.nama_paket}`
     );
 
-    const createdLog = db.prepare('SELECT id_log FROM checkin_logs WHERE member_id = ? ORDER BY id_log DESC LIMIT 1').get(member.id_member);
+    const createdLog = db.prepare('SELECT id_log FROM checkin_logs WHERE member_id = ? ORDER BY id_log DESC LIMIT 1').get(currentMember.id_member);
 
     return res.json({
       success: true,
       action: 'CHECK_IN',
       status: 'ACCESS_GRANTED',
       title: 'ACCESS GRANTED',
-      member,
+      just_activated: justActivated,
+      member: currentMember,
       fasilitas,
       log_id: createdLog.id_log,
       jam_masuk: nowTimeStr,
-      paket: member.membership.nama_paket,
-      sisa_hari: member.sisa_hari,
-      message: `Akses berhasil diberikan untuk ${member.nama} ke fasilitas ${fasilitas}.`
+      paket: currentMember.membership.nama_paket,
+      sisa_hari: currentMember.sisa_hari,
+      message: justActivated
+        ? `Akses dibuka & diaktifkan! Masa aktif ${currentMember.nama} (${currentMember.sisa_hari} hari) resmi dimulai hari ini.`
+        : `Akses berhasil diberikan untuk ${currentMember.nama} ke fasilitas ${fasilitas}.`
     });
 
   } catch (err) {

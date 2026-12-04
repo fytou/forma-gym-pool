@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { X, RefreshCw, Calendar, CreditCard, AlertCircle, CheckCircle2 } from 'lucide-react';
-import { formatRupiah, formatDateIndo, renewMember, getPackages } from '../utils/api';
+import { X, RefreshCw, Calendar, CreditCard, AlertCircle, CheckCircle2, Snowflake, Zap } from 'lucide-react';
+import { formatRupiah, formatDateIndo, renewMember, getPackages, getWibDateToday, addDaysToDateStr } from '../utils/api';
 
 export default function RenewModal({ member, onClose, onSuccess }) {
   const [packages, setPackages] = useState([]);
   const [selectedPkgId, setSelectedPkgId] = useState('');
   const [startDate, setStartDate] = useState('');
+  const [activationMode, setActivationMode] = useState('immediate'); // 'immediate' | 'first_checkin'
   const [paymentMethod, setPaymentMethod] = useState('Tunai');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -26,14 +27,12 @@ export default function RenewModal({ member, onClose, onSuccess }) {
     }
     loadPackages();
 
-    // Default start date calculation:
-    // If current membership active, start day after expiration.
-    // If expired, start today.
-    const todayStr = new Date().toISOString().split('T')[0];
-    if (member.membership?.tanggal_berakhir && member.membership.tanggal_berakhir >= todayStr) {
-      const nextDay = new Date(member.membership.tanggal_berakhir);
-      nextDay.setDate(nextDay.getDate() + 1);
-      setStartDate(nextDay.toISOString().split('T')[0]);
+    // Default start date calculation (WIB):
+    // If current active (non-frozen) membership hasn't expired, start day after expiration.
+    // Otherwise start today WIB.
+    const todayStr = getWibDateToday();
+    if (!member.is_frozen && member.membership?.tanggal_berakhir && member.membership.tanggal_berakhir >= todayStr) {
+      setStartDate(addDaysToDateStr(member.membership.tanggal_berakhir, 1));
     } else {
       setStartDate(todayStr);
     }
@@ -43,10 +42,8 @@ export default function RenewModal({ member, onClose, onSuccess }) {
 
   // Compute calculated end date
   let calculatedEndDate = '';
-  if (startDate && selectedPackage) {
-    const end = new Date(startDate);
-    end.setDate(end.getDate() + Number(selectedPackage.durasi));
-    calculatedEndDate = end.toISOString().split('T')[0];
+  if (startDate && selectedPackage && activationMode === 'immediate') {
+    calculatedEndDate = addDaysToDateStr(startDate, Number(selectedPackage.durasi));
   }
 
   const handleSubmit = async (e) => {
@@ -62,12 +59,14 @@ export default function RenewModal({ member, onClose, onSuccess }) {
     try {
       const res = await renewMember(member.id_member, {
         paket_id: Number(selectedPkgId),
-        tanggal_mulai: startDate,
-        metode_bayar: paymentMethod
+        tanggal_mulai: activationMode === 'immediate' ? startDate : undefined,
+        metode_bayar: paymentMethod,
+        activation_mode: activationMode,
+        bekukan_awal: activationMode === 'first_checkin'
       });
 
       if (res.success) {
-        onSuccess(res.message);
+        onSuccess(res.message, res.data);
         onClose();
       } else {
         setError(res.message || 'Gagal memperpanjang membership');
@@ -81,14 +80,14 @@ export default function RenewModal({ member, onClose, onSuccess }) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full border border-slate-200 overflow-hidden animate-in fade-in zoom-in duration-150">
+      <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full border border-slate-200 overflow-hidden animate-in fade-in zoom-in duration-150 my-auto">
         {/* Header */}
         <div className="bg-slate-900 px-6 py-4 flex items-center justify-between text-white border-b border-slate-800">
           <div className="flex items-center space-x-2.5">
             <RefreshCw className="w-5 h-5 text-[#dfc185]" />
             <div>
               <h3 className="font-bold text-base">Perpanjangan Membership</h3>
-              <p className="text-xs text-slate-400">Perpanjang masa aktif keanggotaan member</p>
+              <p className="text-xs text-slate-400">Perpanjang masa aktif member tanpa bikin ID baru</p>
             </div>
           </div>
           <button onClick={onClose} className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800">
@@ -111,8 +110,15 @@ export default function RenewModal({ member, onClose, onSuccess }) {
               <span>{member.no_hp}</span>
             </div>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Status saat ini: <strong className={member.status === 'Active' ? 'text-[#b89047]' : 'text-rose-600'}>
-                {member.status === 'Active' ? `Aktif (${member.sisa_hari} hari lagi)` : 'Sudah Berakhir'}
+              Status saat ini:{' '}
+              <strong className={
+                member.status === 'Active' ? 'text-[#b89047]' :
+                member.status === 'Frozen' ? 'text-sky-600' :
+                member.status === 'Expiring Soon' ? 'text-amber-600' : 'text-rose-600'
+              }>
+                {member.status === 'Active' ? `Aktif (${member.sisa_hari} hari lagi)` :
+                 member.status === 'Expiring Soon' ? `Akan Habis (${member.sisa_hari} hari lagi)` :
+                 member.status === 'Frozen' ? `Dibekukan (Sisa ${member.sisa_hari} hari)` : 'Sudah Berakhir (Expired)'}
               </strong>
             </p>
           </div>
@@ -132,7 +138,7 @@ export default function RenewModal({ member, onClose, onSuccess }) {
             <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
               Pilih Paket Membership Baru
             </label>
-            <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+            <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
               {packages.map((pkg) => {
                 const isSelected = Number(selectedPkgId) === pkg.id_paket;
                 return (
@@ -165,32 +171,85 @@ export default function RenewModal({ member, onClose, onSuccess }) {
             </div>
           </div>
 
-          {/* Tanggal Mulai & Periode Baru */}
-          <div className="grid grid-cols-2 gap-3 pt-1">
-            <div>
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                Tanggal Mulai Baru
-              </label>
-              <div className="relative">
-                <input
-                  type="date"
-                  value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
-                  className="w-full text-xs font-medium border border-slate-300 rounded-lg p-2.5 bg-white focus:ring-2 focus:ring-[#c5a059] focus:outline-none"
-                  required
-                />
-              </div>
-            </div>
+          {/* Mode Aktivasi */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+              Kapan Masa Aktif Dihitung?
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setActivationMode('immediate')}
+                className={`p-2.5 rounded-xl border text-left transition flex items-start space-x-2 ${
+                  activationMode === 'immediate'
+                    ? 'border-[#c5a059] bg-[#c5a059]/10 ring-1 ring-[#c5a059]'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
+              >
+                <Zap className={`w-4 h-4 mt-0.5 shrink-0 ${activationMode === 'immediate' ? 'text-[#967434]' : 'text-slate-400'}`} />
+                <div>
+                  <span className="text-xs font-bold text-slate-900 block">Aktifkan Langsung</span>
+                  <span className="text-[10px] text-slate-500 block leading-tight mt-0.5">Mulai sesuai tanggal pilih</span>
+                </div>
+              </button>
 
-            <div>
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                Berakhir Pada (Auto)
-              </label>
-              <div className="p-2.5 bg-slate-100 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800">
-                {calculatedEndDate ? formatDateIndo(calculatedEndDate) : '-'}
-              </div>
+              <button
+                type="button"
+                onClick={() => setActivationMode('first_checkin')}
+                className={`p-2.5 rounded-xl border text-left transition flex items-start space-x-2 ${
+                  activationMode === 'first_checkin'
+                    ? 'border-sky-500 bg-sky-50 ring-1 ring-sky-500'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
+              >
+                <Snowflake className={`w-4 h-4 mt-0.5 shrink-0 ${activationMode === 'first_checkin' ? 'text-sky-600' : 'text-slate-400'}`} />
+                <div>
+                  <span className="text-xs font-bold text-slate-900 block">Bekukan Dulu</span>
+                  <span className="text-[10px] text-slate-500 block leading-tight mt-0.5">Aktif saat check-in pertama</span>
+                </div>
+              </button>
             </div>
           </div>
+
+          {/* Tanggal Mulai & Periode Baru OR Info Bekukan */}
+          {activationMode === 'immediate' ? (
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Tanggal Mulai Baru
+                </label>
+                <div className="relative">
+                  <input
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="w-full text-xs font-medium border border-slate-300 rounded-lg p-2.5 bg-white focus:ring-2 focus:ring-[#c5a059] focus:outline-none"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Berakhir Pada (Auto)
+                </label>
+                <div className="p-2.5 bg-slate-100 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800">
+                  {calculatedEndDate ? formatDateIndo(calculatedEndDate) : '-'}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-start space-x-2.5">
+              <Snowflake className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+              <div>
+                <strong className="block">Mode Bekukan (Menunggu Check-in Pertama)</strong>
+                <span className="text-[11px] text-sky-700 block mt-0.5">
+                  Pembayaran tercatat hari ini, tetapi akses dibekukan terlebih dahulu. Hitungan{' '}
+                  <strong>{selectedPackage?.durasi || 30} hari</strong> baru berjalan otomatis saat member scan check-in pertama kali.
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Metode Pembayaran */}
           <div>
@@ -225,7 +284,9 @@ export default function RenewModal({ member, onClose, onSuccess }) {
                 </p>
               </div>
               <div className="text-right text-[11px] text-[#967434] font-medium">
-                Aktif {selectedPackage.durasi} Hari ke depan
+                {activationMode === 'first_checkin'
+                  ? `❄️ Beku dulu (${selectedPackage.durasi} hari sejak check-in)`
+                  : `Aktif ${selectedPackage.durasi} Hari ke depan`}
               </div>
             </div>
           )}

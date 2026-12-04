@@ -65,11 +65,32 @@ db.exec(`
     tanggal_mulai TEXT NOT NULL,
     tanggal_berakhir TEXT NOT NULL,
     status_pembayaran TEXT DEFAULT 'Lunas',
+    is_frozen INTEGER DEFAULT 0,
+    activation_mode TEXT DEFAULT 'immediate',
+    activated_at TEXT,
+    frozen_at TEXT,
+    frozen_remaining_days INTEGER,
     created_at TEXT DEFAULT (datetime('now', 'localtime')),
     FOREIGN KEY (member_id) REFERENCES members(id_member) ON DELETE CASCADE,
     FOREIGN KEY (paket_id) REFERENCES packages(id_paket)
   );
 `);
+
+// Safe non-destructive migrations for existing production DBs
+const membershipMigrations = [
+  "ALTER TABLE memberships ADD COLUMN is_frozen INTEGER DEFAULT 0;",
+  "ALTER TABLE memberships ADD COLUMN activation_mode TEXT DEFAULT 'immediate';",
+  "ALTER TABLE memberships ADD COLUMN activated_at TEXT;",
+  "ALTER TABLE memberships ADD COLUMN frozen_at TEXT;",
+  "ALTER TABLE memberships ADD COLUMN frozen_remaining_days INTEGER;"
+];
+for (const sql of membershipMigrations) {
+  try {
+    db.exec(sql);
+  } catch (e) {
+    // Column already exists
+  }
+}
 
 // 4. Check-in Log
 db.exec(`
@@ -253,10 +274,28 @@ if (!existingUserCount || existingUserCount.count === 0) {
   console.log('Default users seeded: superadmin and kasir');
 }
 
+// Helpers for WIB (Asia/Jakarta) dates
+function getWibDateStr() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+}
+
+function addDaysStr(dateStr, days) {
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + Number(days));
+  return dt.toISOString().split('T')[0];
+}
+
 // Function to calculate helper member status
-function computeMemberStatus(tanggalBerakhir) {
+function computeMemberStatus(tanggalBerakhir, isFrozen = 0) {
+  if (Number(isFrozen) === 1) return 'Frozen';
   if (!tanggalBerakhir) return 'Expired';
-  const today = new Date().toISOString().split('T')[0];
+  const today = getWibDateStr();
   const endDate = new Date(tanggalBerakhir);
   const curDate = new Date(today);
   const diffTime = endDate.getTime() - curDate.getTime();
@@ -566,5 +605,7 @@ seedDatabase();
 module.exports = {
   db,
   computeMemberStatus,
-  hashPassword
+  hashPassword,
+  getWibDateStr,
+  addDaysStr
 };

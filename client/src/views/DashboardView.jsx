@@ -64,6 +64,7 @@ export default function DashboardView({ onNavigateToCheckin, onNavigateToMembers
     member_aktif: 0,
     member_expired: 0,
     member_expiring_soon: 0,
+    member_frozen: 0,
     total_checkin: 0,
     pendapatan: 0,
     occupancy_gym: 0,
@@ -126,6 +127,18 @@ export default function DashboardView({ onNavigateToCheckin, onNavigateToMembers
             {m.member_aktif}
           </div>
           <span className="text-[10px] text-[#b89047] mt-1 block font-medium">Akses berlaku</span>
+          {m.member_frozen > 0 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onNavigateToMembers('Frozen');
+              }}
+              className="mt-1.5 inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800 border border-sky-200 hover:bg-sky-200 transition"
+            >
+              ❄️ {m.member_frozen} Dibekukan
+            </button>
+          )}
         </div>
 
         {/* 3. Member Akan Expired */}

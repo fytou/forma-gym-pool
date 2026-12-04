@@ -26,6 +26,23 @@ export function formatDateIndo(dateStr) {
   }
 }
 
+export function getWibDateToday() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+}
+
+export function addDaysToDateStr(dateStr, days) {
+  if (!dateStr) return '';
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + Number(days));
+  return dt.toISOString().split('T')[0];
+}
+
 export function getStatusBadge(status) {
   switch (status) {
     case 'Active':
@@ -39,6 +56,12 @@ export function getStatusBadge(status) {
         label: 'Akan Habis',
         bg: 'bg-amber-100 text-amber-800 border-amber-300',
         dot: 'bg-amber-500'
+      };
+    case 'Frozen':
+      return {
+        label: 'Dibekukan',
+        bg: 'bg-sky-100 text-sky-800 border-sky-300',
+        dot: 'bg-sky-500'
       };
     case 'Expired':
     default:
@@ -86,6 +109,24 @@ export async function renewMember(id, data) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data)
+  });
+  return res.json();
+}
+
+// Freeze member access
+export async function freezeMember(id, mode = 'auto') {
+  const res = await fetch(`${API_BASE}/members/${id}/freeze`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode })
+  });
+  return res.json();
+}
+
+// Unfreeze member access
+export async function unfreezeMember(id) {
+  const res = await fetch(`${API_BASE}/members/${id}/unfreeze`, {
+    method: 'POST'
   });
   return res.json();
 }

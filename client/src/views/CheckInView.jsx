@@ -15,10 +15,12 @@ import {
   Search,
   ArrowRight,
   Clock,
-  Sparkles
+  Sparkles,
+  Snowflake,
+  Play
 } from 'lucide-react';
 import { Html5Qrcode } from 'html5-qrcode';
-import { scanCheckin, manualCheckout, getDashboard, formatDateIndo } from '../utils/api';
+import { scanCheckin, manualCheckout, getDashboard, formatDateIndo, unfreezeMember } from '../utils/api';
 import { playSuccessSound, playDeniedSound, playCheckoutSound } from '../utils/audio';
 import RenewModal from '../components/RenewModal';
 
@@ -230,6 +232,34 @@ export default function CheckInView({ onNavigateToRegister }) {
       focusInput();
     }
   }
+
+  const handleUnfreezeAndCheckin = async (memberId) => {
+    setLoading(true);
+    try {
+      const uf = await unfreezeMember(memberId);
+      if (!uf.success) {
+        alert(uf.message || 'Gagal membuka pembekuan');
+        return;
+      }
+      lastScanCodeRef.current = '';
+      lastScanTimeRef.current = 0;
+      const res = await scanCheckin(memberId, selectedFacility, 'masuk');
+      setScanResult({
+        ...res,
+        just_activated: true,
+        message: `Pembekuan dibuka! ${res.message || ''}`
+      });
+      if (res.status === 'ACCESS_GRANTED') {
+        playSuccessSound();
+      }
+      loadOccupancy();
+    } catch (err) {
+      alert(err.message || 'Gagal membuka pembekuan');
+    } finally {
+      setLoading(false);
+      focusInput();
+    }
+  };
 
   const isScanningRef = useRef(false);
   const [cameraLoading, setCameraLoading] = useState(false);
@@ -622,6 +652,15 @@ export default function CheckInView({ onNavigateToRegister }) {
                           </div>
                         </div>
 
+                        {scanResult.just_activated && (
+                          <div className="p-2.5 rounded-xl bg-sky-50 border border-sky-300 text-sky-900 text-xs font-bold flex items-center space-x-2">
+                            <Snowflake className="w-4 h-4 text-sky-600 shrink-0" />
+                            <span>
+                              AKTIVASI CHECK-IN PERTAMA BERHASIL! Masa aktif member ({scanResult.sisa_hari} hari) resmi dibuka &amp; mulai dihitung hari ini s/d {scanResult.member?.membership?.tanggal_berakhir ? formatDateIndo(scanResult.member.membership.tanggal_berakhir) : '-'}.
+                            </span>
+                          </div>
+                        )}
+
                         <p className="text-xs text-emerald-800 font-medium pt-1">
                           ✓ Member berhak mengakses fasilitas {scanResult.fasilitas}. Selamat berolahraga!
                         </p>
@@ -694,6 +733,71 @@ export default function CheckInView({ onNavigateToRegister }) {
                           >
                             <RefreshCw className="w-4 h-4" />
                             <span>Perpanjang Membership Sekarang</span>
+                          </button>
+                          <button
+                            onClick={() => { setScanResult(null); focusInput(); }}
+                            className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold rounded-xl text-xs transition"
+                          >
+                            Tutup (Esc)
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 2b. MEMBERSHIP FROZEN (BIRU ES) */}
+              {scanResult.status === 'FROZEN' && (
+                <div className="rounded-2xl border-4 border-sky-500 bg-sky-500/10 p-6 shadow-xl">
+                  <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-sky-500/30 pb-5">
+                    <div className="flex items-center space-x-3.5">
+                      <div className="w-14 h-14 rounded-2xl bg-sky-500 text-white flex items-center justify-center shadow-lg shadow-sky-500/30">
+                        <Snowflake className="w-8 h-8" />
+                      </div>
+                      <div>
+                        <span className="text-xs font-black tracking-widest text-sky-800 uppercase bg-sky-100 px-2.5 py-0.5 rounded-full">
+                          STATUS DIBEKUKAN
+                        </span>
+                        <h1 className="text-2xl sm:text-3xl font-black text-sky-900 tracking-tight mt-1">
+                          AKSES SEDANG DIBEKUKAN
+                        </h1>
+                      </div>
+                    </div>
+
+                    <div className="text-right">
+                      <span className="text-xs text-sky-700 font-bold block">Tersimpan: {scanResult.sisa_hari} Hari Aktif</span>
+                    </div>
+                  </div>
+
+                  {scanResult.member && (
+                    <div className="mt-5 grid grid-cols-1 sm:grid-cols-12 gap-5 items-center">
+                      <div className="sm:col-span-3 flex justify-center">
+                        <img
+                          src={scanResult.member.foto || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=200'}
+                          alt={scanResult.member.nama}
+                          className="w-28 h-28 rounded-2xl object-cover border-4 border-sky-400 shadow-md"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-9 space-y-3">
+                        <div>
+                          <h2 className="text-2xl font-black text-slate-900">{scanResult.member.nama}</h2>
+                          <p className="text-xs font-mono text-slate-500">{scanResult.member.id_member} • {scanResult.member.no_hp}</p>
+                        </div>
+
+                        <div className="p-3 bg-white/90 rounded-xl border border-sky-200 text-xs text-sky-900">
+                          {scanResult.message}
+                        </div>
+
+                        <div className="flex items-center space-x-3 pt-1">
+                          <button
+                            onClick={() => handleUnfreezeAndCheckin(scanResult.member.id_member)}
+                            disabled={loading}
+                            className="px-5 py-2.5 bg-sky-600 hover:bg-sky-700 text-white font-bold rounded-xl text-xs shadow-md shadow-sky-600/30 transition flex items-center space-x-2 disabled:opacity-50"
+                          >
+                            <Play className="w-4 h-4" />
+                            <span>Buka Pembekuan &amp; Check-in Sekarang</span>
                           </button>
                           <button
                             onClick={() => { setScanResult(null); focusInput(); }}

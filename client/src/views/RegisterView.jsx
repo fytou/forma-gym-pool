@@ -53,6 +53,7 @@ export default function RegisterView({ onSuccess }) {
 
   const videoRef = useRef(null);
   const mediaStreamRef = useRef(null);
+  const isSubmittingRef = useRef(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -234,11 +235,13 @@ export default function RegisterView({ onSuccess }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmittingRef.current || loading) return;
     if (!nama.trim() || !noHp.trim() || !selectedPkgId) {
       setError('Mohon lengkapi nama, nomor HP, dan pilihan paket');
       return;
     }
 
+    isSubmittingRef.current = true;
     setLoading(true);
     setError('');
 
@@ -285,6 +288,7 @@ export default function RegisterView({ onSuccess }) {
     } catch (err) {
       setError(err.message || 'Terjadi kesalahan sistem');
     } finally {
+      isSubmittingRef.current = false;
       setLoading(false);
     }
   };

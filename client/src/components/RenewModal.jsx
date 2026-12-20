@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, RefreshCw, Calendar, CreditCard, AlertCircle, CheckCircle2, Snowflake, Zap } from 'lucide-react';
 import { formatRupiah, formatDateIndo, renewMember, getPackages, getWibDateToday, addDaysToDateStr } from '../utils/api';
 
@@ -10,6 +10,7 @@ export default function RenewModal({ member, onClose, onSuccess }) {
   const [paymentMethod, setPaymentMethod] = useState('Tunai');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const isSubmittingRef = useRef(false);
 
   useEffect(() => {
     async function loadPackages() {
@@ -48,11 +49,13 @@ export default function RenewModal({ member, onClose, onSuccess }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmittingRef.current || loading) return;
     if (!selectedPkgId) {
       setError('Silakan pilih paket membership');
       return;
     }
 
+    isSubmittingRef.current = true;
     setLoading(true);
     setError('');
 
@@ -74,6 +77,7 @@ export default function RenewModal({ member, onClose, onSuccess }) {
     } catch (err) {
       setError(err.message || 'Terjadi kesalahan sistem');
     } finally {
+      isSubmittingRef.current = false;
       setLoading(false);
     }
   };

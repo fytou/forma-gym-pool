@@ -10,6 +10,33 @@ function getWibTime() {
   return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date());
 }
 
+function getWibDateTime() {
+  const datePart = getWibDate();
+  const timePart = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  }).format(new Date());
+  return `${datePart} ${timePart}`;
+}
+
+// In-memory short-window deduplication guard to prevent accidental double-input
+const recentSubmissions = new Map();
+function isDuplicateSubmission(key, windowMs = 30000) {
+  const now = Date.now();
+  for (const [k, ts] of recentSubmissions.entries()) {
+    if (now - ts > windowMs) recentSubmissions.delete(k);
+  }
+  const prev = recentSubmissions.get(key);
+  if (prev && (now - prev) < windowMs) {
+    return true;
+  }
+  recentSubmissions.set(key, now);
+  return false;
+}
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -486,6 +513,14 @@ app.post('/api/members', upload.single('foto_file'), async (req, res) => {
       return res.status(400).json({ success: false, message: 'Nama, nomor HP, dan paket wajib diisi' });
     }
 
+    const dupKey = `register:${nama.trim().toLowerCase()}:${no_hp.trim()}:${paket_id}`;
+    if (isDuplicateSubmission(dupKey, 30000)) {
+      return res.status(409).json({
+        success: false,
+        message: 'Pendaftaran member yang sama baru saja diproses beberapa detik lalu. Cek Data Member agar tidak double input.'
+      });
+    }
+
     // Determine photo
     let fotoUrl = 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=200&auto=format&fit=crop&q=80'; // fallback
     if (req.file) {
@@ -545,9 +580,9 @@ app.post('/api/members', upload.single('foto_file'), async (req, res) => {
 
     // Insert Transaction
     db.prepare(`
-      INSERT INTO transactions (membership_id, jumlah_bayar, metode_bayar, jenis)
-      VALUES (?, ?, ?, 'daftar')
-    `).run(membershipRow.id_membership, pkg.harga, metode_bayar || 'Tunai');
+      INSERT INTO transactions (membership_id, jumlah_bayar, metode_bayar, tanggal_bayar, jenis)
+      VALUES (?, ?, ?, ?, 'daftar')
+    `).run(membershipRow.id_membership, pkg.harga, metode_bayar || 'Tunai', getWibDateTime());
 
     // Generate QR Code image as data URL
     const qrDataUrl = await QRCode.toDataURL(qrCode, {
@@ -627,6 +662,14 @@ app.post('/api/members/:id/renew', (req, res) => {
       return res.status(400).json({ success: false, message: 'Paket tidak valid' });
     }
 
+    const dupKey = `renew:${memberId}:${paket_id}:${metode_bayar || 'Tunai'}`;
+    if (isDuplicateSubmission(dupKey, 30000)) {
+      return res.status(409).json({
+        success: false,
+        message: 'Perpanjangan paket yang sama untuk member ini baru saja disimpan beberapa detik lalu. Mohon cek Laporan Keuangan agar tidak terjadi double input!'
+      });
+    }
+
     const todayStr = getWibDate();
     const isFreezeFirstCheckin = bekukan_awal === true || bekukan_awal === 'true' || bekukan_awal === '1' || activation_mode === 'first_checkin';
 
@@ -671,9 +714,9 @@ app.post('/api/members/:id/renew', (req, res) => {
 
     // Insert transaction
     db.prepare(`
-      INSERT INTO transactions (membership_id, jumlah_bayar, metode_bayar, jenis)
-      VALUES (?, ?, ?, 'perpanjang')
-    `).run(membershipRow.id_membership, pkg.harga, metode_bayar || 'Tunai');
+      INSERT INTO transactions (membership_id, jumlah_bayar, metode_bayar, tanggal_bayar, jenis)
+      VALUES (?, ?, ?, ?, 'perpanjang')
+    `).run(membershipRow.id_membership, pkg.harga, metode_bayar || 'Tunai', getWibDateTime());
 
     const updatedMember = getMemberWithDetails(memberId);
 
@@ -1625,8 +1668,8 @@ app.post('/api/pos/checkout', authenticateToken, (req, res) => {
 
     // Insert transaction
     db.prepare(`
-      INSERT INTO pos_transactions (nomor_struk, member_id, nama_pembeli, total_bayar, metode_bayar, catatan, kasir_nama)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO pos_transactions (nomor_struk, member_id, nama_pembeli, total_bayar, metode_bayar, catatan, kasir_nama, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       nomorStruk,
       member_id || null,
@@ -1634,7 +1677,8 @@ app.post('/api/pos/checkout', authenticateToken, (req, res) => {
       totalBayar,
       metode_bayar || 'Tunai',
       catatan || '',
-      kasirNama
+      kasirNama,
+      getWibDateTime()
     );
 
     const posTrx = db.prepare('SELECT id_transaksi_pos FROM pos_transactions WHERE nomor_struk = ?').get(nomorStruk);
@@ -1942,8 +1986,8 @@ app.post('/api/trainers/members', authenticateToken, (req, res) => {
     const targetMemberId = memberRow.id_member;
 
     db.prepare(`
-      INSERT INTO trainer_members (member_id, id_trainer, nama_paket_pt, total_sesi, sesi_tersisa, biaya, catatan)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO trainer_members (member_id, id_trainer, nama_paket_pt, total_sesi, sesi_tersisa, biaya, tanggal_daftar, catatan)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       targetMemberId,
       Number(id_trainer),
@@ -1951,6 +1995,7 @@ app.post('/api/trainers/members', authenticateToken, (req, res) => {
       Number(total_sesi),
       Number(total_sesi),
       Number(biaya || 0),
+      getWibDate(),
       catatan || ''
     );
 
@@ -2458,13 +2503,93 @@ app.post('/api/finance/expenses', authenticateToken, requireRole(['superadmin'])
     }
     const pic = req.user ? (req.user.nama_lengkap || req.user.username) : 'Admin';
     db.prepare(`
-      INSERT INTO expenses (kategori, deskripsi, nominal, metode_bayar, pic)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(kategori, deskripsi.trim(), Number(nominal), metode_bayar || 'Tunai', pic);
+      INSERT INTO expenses (kategori, deskripsi, nominal, tanggal, metode_bayar, pic, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(kategori, deskripsi.trim(), Number(nominal), getWibDate(), metode_bayar || 'Tunai', pic, getWibDateTime());
 
     res.json({ success: true, message: 'Pengeluaran berhasil dicatat' });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Delete Member Gym Transaction (Superadmin Only - fixes double input & rolls back duplicate membership row)
+app.delete('/api/finance/member-transactions/:id', authenticateToken, requireRole(['superadmin']), (req, res) => {
+  try {
+    let rawId = String(req.params.id || '').trim();
+    if (rawId.toUpperCase().startsWith('MEMBER-')) {
+      rawId = rawId.slice(7);
+    } else if (rawId.toUpperCase().startsWith('TRX-')) {
+      rawId = String(parseInt(rawId.slice(4), 10));
+    }
+
+    const trxId = Number(rawId);
+    if (!trxId || Number.isNaN(trxId)) {
+      return res.status(400).json({ success: false, message: 'ID transaksi tidak valid' });
+    }
+
+    const trx = db.prepare(`
+      SELECT t.*, ms.member_id, ms.paket_id, m.nama as member_nama, p.nama_paket
+      FROM transactions t
+      JOIN memberships ms ON t.membership_id = ms.id_membership
+      JOIN members m ON ms.member_id = m.id_member
+      JOIN packages p ON ms.paket_id = p.id_paket
+      WHERE t.id_transaksi = ?
+    `).get(trxId);
+
+    if (!trx) {
+      return res.status(404).json({ success: false, message: 'Transaksi Member Gym tidak ditemukan' });
+    }
+
+    const noRef = `TRX-${String(trx.id_transaksi).padStart(5, '0')}`;
+
+    // Delete the transaction first
+    db.prepare('DELETE FROM transactions WHERE id_transaksi = ?').run(trx.id_transaksi);
+
+    // If no other transaction references the associated membership row, delete that membership row too
+    // so duplicate renewals do not artificially stack/extend expiration dates.
+    const remainingRef = db.prepare('SELECT COUNT(*) as cnt FROM transactions WHERE membership_id = ?').get(trx.membership_id);
+    if (!remainingRef || remainingRef.cnt === 0) {
+      db.prepare('DELETE FROM memberships WHERE id_membership = ?').run(trx.membership_id);
+    }
+
+    res.json({
+      success: true,
+      message: `Transaksi ${noRef} (${trx.member_nama} - ${trx.nama_paket}) berhasil dihapus dari laporan keuangan dan paket terkait telah disesuaikan.`
+    });
+  } catch (err) {
+    console.error('Delete member transaction error:', err);
+    res.status(500).json({ success: false, message: 'Gagal menghapus transaksi: ' + err.message });
+  }
+});
+
+// Delete Trainer PT Transaction (Superadmin Only)
+app.delete('/api/finance/pt-transactions/:id', authenticateToken, requireRole(['superadmin']), (req, res) => {
+  try {
+    let rawId = String(req.params.id || '').trim();
+    if (rawId.toUpperCase().startsWith('PT-')) {
+      rawId = String(parseInt(rawId.slice(3), 10));
+    }
+
+    const ptId = Number(rawId);
+    if (!ptId || Number.isNaN(ptId)) {
+      return res.status(400).json({ success: false, message: 'ID transaksi PT tidak valid' });
+    }
+
+    const ptRow = db.prepare('SELECT * FROM trainer_members WHERE id_pt_member = ?').get(ptId);
+    if (!ptRow) {
+      return res.status(404).json({ success: false, message: 'Data transaksi Trainer (PT) tidak ditemukan' });
+    }
+
+    db.prepare('DELETE FROM trainer_members WHERE id_pt_member = ?').run(ptId);
+
+    res.json({
+      success: true,
+      message: `Transaksi PT-${String(ptId).padStart(4, '0')} berhasil dihapus.`
+    });
+  } catch (err) {
+    console.error('Delete PT transaction error:', err);
+    res.status(500).json({ success: false, message: 'Gagal menghapus transaksi PT: ' + err.message });
   }
 });
 

@@ -634,5 +634,23 @@ export async function getUnifiedTransactions(params = {}) {
   return res.json();
 }
 
+export async function deleteMemberTransaction(id) {
+  const token = getAuthToken();
+  const res = await fetch(`${API_BASE}/finance/member-transactions/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: { 'Authorization': `Bearer ${token}` }
+  });
+  return res.json();
+}
+
+export async function deletePtFinanceTransaction(id) {
+  const token = getAuthToken();
+  const res = await fetch(`${API_BASE}/finance/pt-transactions/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: { 'Authorization': `Bearer ${token}` }
+  });
+  return res.json();
+}
+
 
 

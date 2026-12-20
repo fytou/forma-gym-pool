@@ -8,10 +8,12 @@ import {
 } from 'lucide-react';
 import { 
   getTransactions, formatRupiah, formatDateIndo, getFinanceSummary, getDailyFinanceRecap,
-  addExpense, updateExpense, deleteExpense, deletePosTransaction, getUnifiedTransactions, getExpenses 
+  addExpense, updateExpense, deleteExpense, deletePosTransaction, deleteMemberTransaction,
+  deletePtFinanceTransaction, getUnifiedTransactions, getExpenses, getStoredUser
 } from '../utils/api';
 
 export default function TransactionsView() {
+  const isSuperadmin = getStoredUser()?.role === 'superadmin';
   // viewMode: 'recap_harian' (Tabel Pendapatan Per Hari) or 'transaksi_rinci' (Daftar Transaksi Satuan)
   const [viewMode, setViewMode] = useState('recap_harian');
 
@@ -280,6 +282,65 @@ export default function TransactionsView() {
       }
     } catch (err) {
       alert(err.message || 'Gagal membatalkan transaksi POS');
+    }
+  };
+
+  const handleDeleteMemberTrx = async (item) => {
+    if (!isSuperadmin) {
+      alert('Hanya Superadmin yang diizinkan menghapus transaksi.');
+      return;
+    }
+    if (!window.confirm(`Yakin ingin menghapus transaksi Member Gym "${item.no_referensi}"?\n\nMember: ${item.pihak_terkait} (${item.kode_id})\nPaket: ${item.deskripsi}\nNominal: ${formatRupiah(item.nominal)}\n\nNominal akan dihapus dari laporan keuangan dan masa berlaku paket yang terkait dengan inputan ini akan dibatalkan/dikembalikan ke data sebelumnya.`)) {
+      return;
+    }
+    try {
+      const res = await deleteMemberTransaction(item.unique_id);
+      if (res.success) {
+        alert(res.message);
+        setSelectedItem(null);
+        fetchFinanceSummary();
+        fetchDailyRecap();
+        fetchData();
+      } else {
+        alert(res.message || 'Gagal menghapus transaksi Member Gym');
+      }
+    } catch (err) {
+      alert(err.message || 'Gagal menghapus transaksi Member Gym');
+    }
+  };
+
+  const handleDeletePtTrx = async (item) => {
+    if (!isSuperadmin) {
+      alert('Hanya Superadmin yang diizinkan menghapus transaksi.');
+      return;
+    }
+    if (!window.confirm(`Yakin ingin menghapus transaksi Trainer (PT) "${item.no_referensi}"?\n\nMember: ${item.pihak_terkait}\nNominal: ${formatRupiah(item.nominal)}\n\nData ini akan dihapus permanen dari laporan keuangan & daftar PT.`)) {
+      return;
+    }
+    try {
+      const res = await deletePtFinanceTransaction(item.unique_id);
+      if (res.success) {
+        alert(res.message);
+        setSelectedItem(null);
+        fetchFinanceSummary();
+        fetchDailyRecap();
+        fetchData();
+      } else {
+        alert(res.message || 'Gagal menghapus transaksi PT');
+      }
+    } catch (err) {
+      alert(err.message || 'Gagal menghapus transaksi PT');
+    }
+  };
+
+  const handleDeleteAnyTransaction = (item) => {
+    if (!isSuperadmin) return;
+    if (item.kategori === 'Member Gym') {
+      handleDeleteMemberTrx(item);
+    } else if (item.kategori === 'Trainer (PT)') {
+      handleDeletePtTrx(item);
+    } else if (item.kategori.includes('POS') || item.kategori.includes('Visit') || item.kategori.includes('Belanja')) {
+      handleDeletePos(item.no_referensi || item.unique_id.replace('POS-', ''), item.no_referensi);
     }
   };
 
@@ -1033,11 +1094,17 @@ export default function TransactionsView() {
                                 >
                                   <Eye className="w-4 h-4" />
                                 </button>
-                                {(item.kategori.includes('POS') || item.kategori.includes('Visit') || item.kategori.includes('Belanja')) && (
+                                {isSuperadmin && (
                                   <button
-                                    onClick={() => handleDeletePos(item.no_referensi || item.unique_id.replace('POS-', ''), item.no_referensi)}
+                                    onClick={() => handleDeleteAnyTransaction(item)}
                                     className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
-                                    title="Batalkan & Hapus Transaksi Kasir (Kembalikan Stok Barang)"
+                                    title={
+                                      item.kategori === 'Member Gym'
+                                        ? 'Hapus Transaksi Member Gym (Superadmin)'
+                                        : item.kategori === 'Trainer (PT)'
+                                        ? 'Hapus Transaksi Trainer PT (Superadmin)'
+                                        : 'Batalkan & Hapus Transaksi Kasir (Kembalikan Stok Barang)'
+                                    }
                                   >
                                     <Trash2 className="w-4 h-4" />
                                   </button>
@@ -1141,11 +1208,22 @@ export default function TransactionsView() {
               </div>
             </div>
 
-            <div className="mt-4 flex items-center justify-end">
+            <div className="mt-4 flex items-center gap-2.5">
+              {isSuperadmin && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteAnyTransaction(selectedItem)}
+                  className="px-4 py-2.5 rounded-xl text-xs font-bold bg-rose-600/20 text-rose-400 border border-rose-500/40 hover:bg-rose-600 hover:text-white transition flex items-center space-x-1.5 shrink-0"
+                  title="Hapus transaksi ini jika terjadi double input"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Hapus Transaksi</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSelectedItem(null)}
-                className="w-full py-2.5 rounded-xl text-xs font-bold bg-[#c5a059] text-slate-950 hover:bg-[#b89047] transition shadow"
+                className="flex-1 py-2.5 rounded-xl text-xs font-bold bg-[#c5a059] text-slate-950 hover:bg-[#b89047] transition shadow"
               >
                 Tutup Bukti Transaksi
               </button>

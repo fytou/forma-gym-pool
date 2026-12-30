@@ -3,7 +3,20 @@ const { DatabaseSync } = require('node:sqlite');
 const path = require('path');
 const fs = require('fs');
 
-const dbPath = path.join(__dirname, 'forma.db');
+const volumeDbDir = path.join(__dirname, 'db_data');
+const defaultDbPath = path.join(__dirname, 'forma.db');
+let dbPath = defaultDbPath;
+
+if (process.env.DB_PATH) {
+  dbPath = process.env.DB_PATH;
+} else if (fs.existsSync(volumeDbDir)) {
+  dbPath = path.join(volumeDbDir, 'forma.db');
+  if (!fs.existsSync(dbPath) && fs.existsSync(defaultDbPath)) {
+    fs.copyFileSync(defaultDbPath, dbPath);
+    console.log('Migrated forma.db into persistent volume:', dbPath);
+  }
+}
+console.log('Using SQLite database at:', dbPath);
 const db = new DatabaseSync(dbPath);
 
 // Enable WAL mode and foreign keys

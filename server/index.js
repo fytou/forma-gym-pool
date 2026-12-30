@@ -77,7 +77,13 @@ app.use('/uploads', express.static(uploadsDir, {
 // Serve client build if it exists
 const clientDist = path.join(__dirname, '../client/dist');
 if (fs.existsSync(clientDist)) {
-  app.use(express.static(clientDist));
+  app.use(express.static(clientDist, {
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('index.html')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      }
+    }
+  }));
 }
 
 // Helper: Format Rupiah
@@ -2647,8 +2653,13 @@ app.get('/api/health', (req, res) => {
 
 // Wildcard fallback for single page application
 app.get('*', (req, res) => {
+  // Never return index.html for missing JS/CSS assets or API endpoints (prevents MIME/cache poisoning)
+  if (req.path.startsWith('/assets/') || req.path.startsWith('/api/')) {
+    return res.status(404).send('Not found');
+  }
   const indexPath = path.join(__dirname, '../client/dist/index.html');
   if (fs.existsSync(indexPath)) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.sendFile(indexPath);
   } else {
     res.status(404).send('FORMA API Server is running. Client build not found.');

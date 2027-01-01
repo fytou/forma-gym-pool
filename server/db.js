@@ -583,13 +583,20 @@ function seedDatabase() {
     }
   }
 
-  // 5. Seed sample expense if empty
-  const expCount = db.prepare('SELECT COUNT(*) as count FROM expenses').get().count;
-  if (expCount === 0) {
-    db.prepare(`
-      INSERT INTO expenses (kategori, deskripsi, nominal, pic)
-      VALUES ('Operasional', 'Restock Le Minerale 2 Dus & Roti', 180000, 'Staff Kasir')
+  // 5. Never seed dummy expenses; remove legacy auto-seeded dummy expense if still present
+  try {
+    const removed = db.prepare(`
+      DELETE FROM expenses
+      WHERE kategori = 'Operasional'
+        AND deskripsi = 'Restock Le Minerale 2 Dus & Roti'
+        AND nominal = 180000
+        AND pic = 'Staff Kasir'
     `).run();
+    if (removed && removed.changes > 0) {
+      console.log('Removed legacy dummy seeded expense rows:', removed.changes);
+    }
+  } catch (e) {
+    console.error('Error cleaning legacy seeded expense:', e.message);
   }
 
   // 6. Ensure Daily Visit Tickets (Gym & Pool) exist in POS Products

@@ -2363,6 +2363,11 @@ app.get('/api/finance/daily-recap', authenticateToken, requireRole(['superadmin'
           FROM expenses e
           WHERE substr(e.tanggal, 1, 10) = ad.tgl
         ), 0) as pengeluaran,
+        COALESCE((
+          SELECT COUNT(*)
+          FROM expenses e
+          WHERE substr(e.tanggal, 1, 10) = ad.tgl
+        ), 0) as jumlah_pengeluaran,
         (
           COALESCE((SELECT COUNT(*) FROM transactions t WHERE substr(t.tanggal_bayar, 1, 10) = ad.tgl), 0) +
           COALESCE((SELECT COUNT(*) FROM pos_transactions pt WHERE substr(pt.created_at, 1, 10) = ad.tgl), 0) +
@@ -2391,6 +2396,7 @@ app.get('/api/finance/daily-recap', authenticateToken, requireRole(['superadmin'
     const totalBelanja = enriched.reduce((acc, c) => acc + c.omzet_belanja, 0);
     const totalPt = enriched.reduce((acc, c) => acc + c.omzet_pt, 0);
     const totalPengeluaran = enriched.reduce((acc, c) => acc + c.pengeluaran, 0);
+    const totalJumlahPengeluaran = enriched.reduce((acc, c) => acc + (c.jumlah_pengeluaran || 0), 0);
     const grandOmzet = totalMember + totalVisit + totalBelanja + totalPt;
     const grandBersih = grandOmzet - totalPengeluaran;
 
@@ -2404,6 +2410,7 @@ app.get('/api/finance/daily-recap', authenticateToken, requireRole(['superadmin'
         total_pt: totalPt,
         total_omzet: grandOmzet,
         total_pengeluaran: totalPengeluaran,
+        jumlah_pengeluaran: totalJumlahPengeluaran,
         kas_bersih: grandBersih,
         total_hari: enriched.length
       }
@@ -2413,86 +2420,73 @@ app.get('/api/finance/daily-recap', authenticateToken, requireRole(['superadmin'
   }
 });
 
-// Get Expenses with search, period filters, and pagination
+// Get Expenses with search, period filters, category breakdown, and pagination
 app.get('/api/finance/expenses', authenticateToken, requireRole(['superadmin']), (req, res) => {
   try {
-    const { search = '', tanggal = '', bulan = '', tahun = '', kategori = '', limit = 10, page = 1 } = req.query;
+    const { search = '', tanggal = '', bulan = '', tahun = '', kategori = '', limit = 15, page = 1 } = req.query;
 
-    let query = `
-      SELECT *
-      FROM expenses
-      WHERE 1=1
-    `;
-    const params = [];
-
-    if (kategori && kategori !== 'Semua') {
-      query += ` AND kategori = ?`;
-      params.push(kategori);
-    }
+    let baseWhere = ' WHERE 1=1';
+    const baseParams = [];
 
     if (search && search.trim()) {
       const s = `%${search.trim()}%`;
-      query += ` AND (deskripsi LIKE ? OR kategori LIKE ? OR pic LIKE ? OR metode_bayar LIKE ?)`;
-      params.push(s, s, s, s);
+      baseWhere += ` AND (deskripsi LIKE ? OR kategori LIKE ? OR pic LIKE ? OR metode_bayar LIKE ?)`;
+      baseParams.push(s, s, s, s);
     }
 
     if (tanggal) {
-      query += ` AND tanggal LIKE ?`;
-      params.push(`${tanggal}%`);
+      baseWhere += ` AND tanggal LIKE ?`;
+      baseParams.push(`${tanggal}%`);
     } else if (bulan && tahun) {
       const ym = `${tahun}-${String(bulan).padStart(2, '0')}%`;
-      query += ` AND tanggal LIKE ?`;
-      params.push(ym);
+      baseWhere += ` AND tanggal LIKE ?`;
+      baseParams.push(ym);
     } else if (tahun) {
       const y = `${tahun}%`;
-      query += ` AND tanggal LIKE ?`;
-      params.push(y);
+      baseWhere += ` AND tanggal LIKE ?`;
+      baseParams.push(y);
     }
 
-    // Sum query
-    let sumQuery = `
+    let filterWhere = baseWhere;
+    const filterParams = [...baseParams];
+    if (kategori && kategori !== 'Semua') {
+      filterWhere += ` AND kategori = ?`;
+      filterParams.push(kategori);
+    }
+
+    const stat = db.prepare(`
       SELECT COUNT(*) as total_count, COALESCE(SUM(nominal), 0) as total_nominal
       FROM expenses
-      WHERE 1=1
-    `;
-    const sumParams = [];
-    if (kategori && kategori !== 'Semua') {
-      sumQuery += ` AND kategori = ?`;
-      sumParams.push(kategori);
-    }
-    if (search && search.trim()) {
-      const s = `%${search.trim()}%`;
-      sumQuery += ` AND (deskripsi LIKE ? OR kategori LIKE ? OR pic LIKE ? OR metode_bayar LIKE ?)`;
-      sumParams.push(s, s, s, s);
-    }
-    if (tanggal) {
-      sumQuery += ` AND tanggal LIKE ?`;
-      sumParams.push(`${tanggal}%`);
-    } else if (bulan && tahun) {
-      const ym = `${tahun}-${String(bulan).padStart(2, '0')}%`;
-      sumQuery += ` AND tanggal LIKE ?`;
-      params.push(ym);
-    } else if (tahun) {
-      const y = `${tahun}%`;
-      sumQuery += ` AND tanggal LIKE ?`;
-      sumParams.push(y);
-    }
+      ${filterWhere}
+    `).get(...filterParams);
 
-    const stat = db.prepare(sumQuery).get(...sumParams);
+    const categoryBreakdown = db.prepare(`
+      SELECT kategori, COUNT(*) as count, COALESCE(SUM(nominal), 0) as total_nominal
+      FROM expenses
+      ${baseWhere}
+      GROUP BY kategori
+      ORDER BY total_nominal DESC
+    `).all(...baseParams);
 
-    query += ` ORDER BY id_pengeluaran DESC LIMIT ? OFFSET ?`;
-    const numLimit = Number(limit) || 10;
-    const numOffset = ((Number(page) || 1) - 1) * numLimit;
-    params.push(numLimit, numOffset);
+    const numLimit = Math.min(Math.max(Number(limit) || 15, 1), 200);
+    const numPage = Math.max(Number(page) || 1, 1);
+    const numOffset = (numPage - 1) * numLimit;
 
-    const rows = db.prepare(query).all(...params);
+    const rows = db.prepare(`
+      SELECT *
+      FROM expenses
+      ${filterWhere}
+      ORDER BY tanggal DESC, id_pengeluaran DESC
+      LIMIT ? OFFSET ?
+    `).all(...filterParams, numLimit, numOffset);
 
     res.json({
       success: true,
       data: rows,
       total_count: stat?.total_count || 0,
       total_nominal: stat?.total_nominal || 0,
-      page: Number(page) || 1,
+      category_breakdown: categoryBreakdown,
+      page: numPage,
       limit: numLimit
     });
   } catch (err) {
@@ -2503,17 +2497,39 @@ app.get('/api/finance/expenses', authenticateToken, requireRole(['superadmin']),
 // Add Expense
 app.post('/api/finance/expenses', authenticateToken, requireRole(['superadmin']), (req, res) => {
   try {
-    const { kategori, deskripsi, nominal, metode_bayar } = req.body;
-    if (!kategori || !deskripsi || !nominal) {
-      return res.status(400).json({ success: false, message: 'Kategori, deskripsi, dan nominal wajib diisi' });
+    const { kategori, deskripsi, nominal, tanggal, metode_bayar, pic } = req.body || {};
+    const cleanKategori = String(kategori || '').trim();
+    const cleanDeskripsi = String(deskripsi || '').trim();
+    const numNominal = Number(nominal);
+
+    if (!cleanKategori || !cleanDeskripsi) {
+      return res.status(400).json({ success: false, message: 'Kategori dan deskripsi wajib diisi' });
     }
-    const pic = req.user ? (req.user.nama_lengkap || req.user.username) : 'Admin';
-    db.prepare(`
+    if (!Number.isFinite(numNominal) || numNominal <= 0) {
+      return res.status(400).json({ success: false, message: 'Nominal pengeluaran harus lebih dari Rp 0' });
+    }
+
+    const rawTanggal = String(tanggal || '').trim();
+    const expDate = /^\d{4}-\d{2}-\d{2}$/.test(rawTanggal) ? rawTanggal : getWibDate();
+    const cleanMetode = String(metode_bayar || 'Tunai').trim() || 'Tunai';
+    const cleanPic = String(pic || '').trim() || (req.user ? (req.user.nama_lengkap || req.user.username) : 'Admin');
+
+    const dupKey = `expense:${cleanKategori}:${cleanDeskripsi.toLowerCase()}:${numNominal}:${expDate}`;
+    if (isDuplicateSubmission(dupKey, 10000)) {
+      return res.status(409).json({
+        success: false,
+        message: 'Catatan pengeluaran yang sama baru saja disimpan beberapa detik lalu.'
+      });
+    }
+
+    const result = db.prepare(`
       INSERT INTO expenses (kategori, deskripsi, nominal, tanggal, metode_bayar, pic, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(kategori, deskripsi.trim(), Number(nominal), getWibDate(), metode_bayar || 'Tunai', pic, getWibDateTime());
+    `).run(cleanKategori, cleanDeskripsi, numNominal, expDate, cleanMetode, cleanPic, getWibDateTime());
 
-    res.json({ success: true, message: 'Pengeluaran berhasil dicatat' });
+    const createdRow = db.prepare('SELECT * FROM expenses WHERE id_pengeluaran = ?').get(result.lastInsertRowid);
+
+    res.json({ success: true, message: 'Pengeluaran berhasil dicatat', data: createdRow });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -2602,18 +2618,44 @@ app.delete('/api/finance/pt-transactions/:id', authenticateToken, requireRole(['
 // Update Expense
 app.put('/api/finance/expenses/:id', authenticateToken, requireRole(['superadmin']), (req, res) => {
   try {
-    const { kategori, deskripsi, nominal, metode_bayar } = req.body;
-    if (!kategori || !deskripsi || !nominal) {
-      return res.status(400).json({ success: false, message: 'Kategori, deskripsi, dan nominal wajib diisi' });
+    const expId = Number(req.params.id);
+    if (!Number.isInteger(expId) || expId <= 0) {
+      return res.status(400).json({ success: false, message: 'ID pengeluaran tidak valid' });
     }
-    const pic = req.user ? (req.user.nama_lengkap || req.user.username) : 'Admin';
+
+    const existing = db.prepare('SELECT * FROM expenses WHERE id_pengeluaran = ?').get(expId);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Catatan pengeluaran tidak ditemukan' });
+    }
+
+    const { kategori, deskripsi, nominal, tanggal, metode_bayar, pic } = req.body || {};
+    const cleanKategori = String(kategori || '').trim();
+    const cleanDeskripsi = String(deskripsi || '').trim();
+    const numNominal = Number(nominal);
+
+    if (!cleanKategori || !cleanDeskripsi) {
+      return res.status(400).json({ success: false, message: 'Kategori dan deskripsi wajib diisi' });
+    }
+    if (!Number.isFinite(numNominal) || numNominal <= 0) {
+      return res.status(400).json({ success: false, message: 'Nominal pengeluaran harus lebih dari Rp 0' });
+    }
+
+    const rawTanggal = String(tanggal || '').trim();
+    const expDate = /^\d{4}-\d{2}-\d{2}$/.test(rawTanggal)
+      ? rawTanggal
+      : (existing.tanggal ? String(existing.tanggal).slice(0, 10) : getWibDate());
+    const cleanMetode = String(metode_bayar || '').trim() || existing.metode_bayar || 'Tunai';
+    const cleanPic = String(pic || '').trim() || existing.pic || (req.user ? (req.user.nama_lengkap || req.user.username) : 'Admin');
+
     db.prepare(`
       UPDATE expenses
-      SET kategori = ?, deskripsi = ?, nominal = ?, metode_bayar = ?, pic = ?
+      SET kategori = ?, deskripsi = ?, nominal = ?, tanggal = ?, metode_bayar = ?, pic = ?
       WHERE id_pengeluaran = ?
-    `).run(kategori, deskripsi.trim(), Number(nominal), metode_bayar || 'Tunai', pic, req.params.id);
+    `).run(cleanKategori, cleanDeskripsi, numNominal, expDate, cleanMetode, cleanPic, expId);
 
-    res.json({ success: true, message: 'Catatan pengeluaran berhasil diperbarui' });
+    const updatedRow = db.prepare('SELECT * FROM expenses WHERE id_pengeluaran = ?').get(expId);
+
+    res.json({ success: true, message: 'Catatan pengeluaran berhasil diperbarui', data: updatedRow });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -2622,7 +2664,17 @@ app.put('/api/finance/expenses/:id', authenticateToken, requireRole(['superadmin
 // Delete Expense
 app.delete('/api/finance/expenses/:id', authenticateToken, requireRole(['superadmin']), (req, res) => {
   try {
-    db.prepare('DELETE FROM expenses WHERE id_pengeluaran = ?').run(req.params.id);
+    const expId = Number(req.params.id);
+    if (!Number.isInteger(expId) || expId <= 0) {
+      return res.status(400).json({ success: false, message: 'ID pengeluaran tidak valid' });
+    }
+
+    const existing = db.prepare('SELECT * FROM expenses WHERE id_pengeluaran = ?').get(expId);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Catatan pengeluaran tidak ditemukan' });
+    }
+
+    db.prepare('DELETE FROM expenses WHERE id_pengeluaran = ?').run(expId);
     res.json({ success: true, message: 'Catatan pengeluaran berhasil dihapus' });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
